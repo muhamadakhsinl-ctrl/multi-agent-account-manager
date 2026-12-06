@@ -133,30 +133,12 @@ jobs:
           workspaces: ./src-tauri -> target
       - run: npm ci
       - run: npm run tauri -- android init --ci --skip-targets-install
-      - name: Enable per-ABI APK splits (debug only)
-        if: env.APK_VARIANT == 'debug'
-        run: |
-          f=src-tauri/gen/android/app/build.gradle.kts
-          python3 - "$f" <<'PY'
-          import sys
-          p = sys.argv[1]
-          s = open(p).read()
-          if 'splits' in s:
-              print('splits already present, skipping')
-              sys.exit(0)
-          anchor = 'android {'
-          i = s.index(anchor) + len(anchor)
-          block = '\n    splits {\n        abi {\n            isEnable = true\n            reset()\n            include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")\n            isUniversalApk = false\n        }\n    }\n'
-          open(p, 'w').write(s[:i] + block + s[i:])
-          print('splits block inserted')
-          PY
-          grep -n -A 10 'splits' "$f"
       - name: Build test APK
         if: env.APK_VARIANT == 'debug'
         run: |
           ok=0
           for attempt in 1 2 3; do
-            if npm run tauri -- android build --debug --apk --ci; then
+            if npm run tauri -- android build --debug --apk --split-per-abi --ci; then
               ok=1
               break
             fi
@@ -166,7 +148,7 @@ jobs:
           if [ "$ok" -ne 1 ]; then
             exit 1
           fi
-          for f in src-tauri/gen/android/app/build/outputs/apk/debug/app-*-debug.apk; do
+          for f in src-tauri/gen/android/app/build/outputs/apk/*/debug/app-*-debug.apk; do
             abi=$(basename "$f" .apk | sed 's/^app-//; s/-debug$//')
             cp "$f" "$RUNNER_TEMP/account-manager-debug-$abi.apk"
           done
