@@ -148,6 +148,32 @@ export interface SubscriptionNode {
   enabled: boolean;
 }
 
+export interface VpnProfile {
+  id: string;
+  name: string;
+  privateKey: string;
+  publicKey?: string;
+  address: string[];
+  dns: string[];
+  peerPublicKey: string;
+  peerPresharedKey?: string | null;
+  endpoint: string;
+  allowedIps: string[];
+  persistentKeepaliveSecs?: number | null;
+  createdAtMs: number;
+}
+
+export interface VpnStatus {
+  up: boolean;
+  profileId?: string | null;
+  profileName?: string | null;
+  endpoint?: string | null;
+  startedAtMs?: number | null;
+  useTun: boolean;
+  localPort?: number | null;
+  lastHandshakeMs?: number | null;
+}
+
 export interface ProxyPool {
   id: string;
   name: string;
@@ -181,6 +207,7 @@ export interface AccountRecord {
   proxyViaRelay?: boolean;
   proxyPoolId?: string | null;
   proxyPoolNodeId?: string | null;
+  vpnProfileId?: string | null;
   timezone: string | null;
   avatarUrl: string | null;
   quotaText: string | null;
@@ -369,6 +396,8 @@ export interface ManagerSnapshot {
   externalAgents: ExternalAgentRecord[];
   cueDirectChats?: CueDirectChatRecord[];
   proxyPools?: ProxyPool[];
+  vpnProfiles?: VpnProfile[];
+  vpnStatus?: VpnStatus | null;
   accountErrors?: AccountPageError[];
   cueBrowserWaitingUuid?: string | null;
   harkBrowserWaitingUuid?: string | null;

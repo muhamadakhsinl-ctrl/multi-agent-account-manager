@@ -1,5 +1,6 @@
-use crate::storage::{ProxyPool, SubscriptionNode};
+use crate::storage::{ProxyPool, SubscriptionNode, VpnProfile};
 use base64::Engine as _;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -1101,6 +1102,364 @@ pub struct ChainedAccountSpec {
   pub landing_url: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnStatus {
+  pub up: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub profile_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub profile_name: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub endpoint: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub started_at_ms: Option<u64>,
+  #[serde(default)]
+  pub use_tun: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_port: Option<u16>,
+  /// Last WireGuard handshake time. sing-box exposes no handshake API, so
+  /// this is always None for now; `up` + `started_at_ms` are the signal.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last_handshake_ms: Option<u64>,
+}
+
+impl Default for VpnStatus {
+  fn default() -> Self {
+    Self {
+      up: false,
+      profile_id: None,
+      profile_name: None,
+      endpoint: None,
+      started_at_ms: None,
+      use_tun: false,
+      local_port: None,
+      last_handshake_ms: None,
+    }
+  }
+}
+
+/// Decode a WireGuard base64 key (32 bytes, standard base64, padding optional).
+pub fn decode_wireguard_key(raw: &str) -> Result<[u8; 32], String> {
+  let cleaned: String = raw.trim().chars().filter(|c| !c.is_ascii_whitespace()).collect();
+  if cleaned.is_empty() {
+    return Err("WireGuard 密钥不能为空".to_string());
+  }
+  let padded = {
+    let pad_len = (4 - (cleaned.len() % 4)) % 4;
+    format!("{cleaned}{}", "=".repeat(pad_len))
+  };
+  let bytes = base64::engine::general_purpose::STANDARD
+    .decode(padded.as_bytes())
+    .map_err(|_| "WireGuard 密钥不是有效的 Base64".to_string())?;
+  bytes
+    .try_into()
+    .map_err(|_| "WireGuard 密钥必须是 32 字节".to_string())
+}
+
+/// Generate a fresh WireGuard keypair. Private key is 32 random bytes
+/// (clamped X25519 scalar); public key is X25519(private, basepoint).
+/// Uses curve25519-dalek, already a transitive dependency (via snow).
+pub fn generate_wireguard_keypair() -> (String, String) {
+  use rand::RngCore;
+  let mut private_bytes = [0u8; 32];
+  rand::thread_rng().fill_bytes(&mut private_bytes);
+  let public = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(private_bytes);
+  let enc = base64::engine::general_purpose::STANDARD;
+  (
+    enc.encode(private_bytes),
+    enc.encode(public.as_bytes()),
+  )
+}
+
+pub fn derive_wireguard_public_key(private_key: &str) -> Result<String, String> {
+  let private_bytes = decode_wireguard_key(private_key)?;
+  let public = curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(private_bytes);
+  Ok(base64::engine::general_purpose::STANDARD.encode(public.as_bytes()))
+}
+
+fn split_csv_list(raw: &str) -> Vec<String> {
+  raw
+    .split(',')
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(ToString::to_string)
+    .collect()
+}
+
+fn parse_cidr(raw: &str) -> Result<(), String> {
+  let (ip_part, prefix_part) = raw
+    .split_once('/')
+    .ok_or_else(|| format!("地址缺少 CIDR 前缀: {raw}"))?;
+  let ip: std::net::IpAddr = ip_part
+    .parse()
+    .map_err(|_| format!("无效的 IP 地址: {ip_part}"))?;
+  let prefix: u8 = prefix_part
+    .parse()
+    .map_err(|_| format!("无效的 CIDR 前缀: {raw}"))?;
+  let max = if ip.is_ipv4() { 32 } else { 128 };
+  if prefix > max {
+    return Err(format!("CIDR 前缀超出范围: {raw}"));
+  }
+  Ok(())
+}
+
+fn parse_endpoint(raw: &str) -> Result<(String, u16), String> {
+  let raw = raw.trim();
+  if raw.is_empty() {
+    return Err("Endpoint 不能为空".to_string());
+  }
+  let (host, port_str) = match raw.rsplit_once(':') {
+    Some((h, p)) if !h.is_empty() && !p.is_empty() => (h, p),
+    _ => return Err(format!("Endpoint 格式应为 host:port: {raw}")),
+  };
+  let host = host.trim_matches(['[', ']']);
+  if host.is_empty() {
+    return Err(format!("Endpoint 缺少主机名: {raw}"));
+  }
+  let port: u16 = port_str
+    .parse()
+    .map_err(|_| format!("Endpoint 端口无效: {raw}"))?;
+  if port == 0 {
+    return Err(format!("Endpoint 端口无效: {raw}"));
+  }
+  Ok((host.to_string(), port))
+}
+
+/// Validate a VPN profile enough to build a sing-box config from it.
+pub fn validate_vpn_profile(profile: &VpnProfile) -> Result<(), String> {
+  if profile.name.trim().is_empty() {
+    return Err("VPN 名称不能为空".to_string());
+  }
+  decode_wireguard_key(&profile.private_key).map_err(|e| format!("私钥无效: {e}"))?;
+  if !profile.peer_public_key.trim().is_empty() {
+    decode_wireguard_key(&profile.peer_public_key).map_err(|e| format!("对方公钥无效: {e}"))?;
+  } else {
+    return Err("对方公钥不能为空".to_string());
+  }
+  if let Some(psk) = profile.peer_preshared_key.as_deref() {
+    if !psk.trim().is_empty() {
+      decode_wireguard_key(psk).map_err(|e| format!("预共享密钥无效: {e}"))?;
+    }
+  }
+  if profile.address.is_empty() {
+    return Err("本端地址 (Address) 不能为空，例如 10.8.0.2/32".to_string());
+  }
+  for addr in &profile.address {
+    parse_cidr(addr)?;
+  }
+  if profile.allowed_ips.is_empty() {
+    return Err("AllowedIPs 不能为空，例如 0.0.0.0/0".to_string());
+  }
+  for ip in &profile.allowed_ips {
+    parse_cidr(ip)?;
+  }
+  for dns in &profile.dns {
+    let _: std::net::IpAddr = dns
+      .parse()
+      .map_err(|_| format!("DNS 服务器地址无效: {dns}"))?;
+  }
+  parse_endpoint(&profile.endpoint)?;
+  Ok(())
+}
+
+/// Parse a WireGuard `.conf` text ([Interface] + [Peer]) into a profile.
+/// `id`/`name` are filled in by the caller; `created_at_ms` stays 0.
+pub fn parse_wireguard_conf(text: &str, name: &str) -> Result<VpnProfile, String> {
+  let mut section = "";
+  let mut private_key = String::new();
+  let mut address: Vec<String> = Vec::new();
+  let mut dns: Vec<String> = Vec::new();
+  let mut peer_public_key = String::new();
+  let mut peer_preshared_key: Option<String> = None;
+  let mut endpoint = String::new();
+  let mut allowed_ips: Vec<String> = Vec::new();
+  let mut persistent_keepalive_secs: Option<u16> = None;
+  let mut seen_interface = false;
+  let mut seen_peer = false;
+
+  for raw_line in text.lines() {
+    let line = raw_line.trim();
+    if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+      continue;
+    }
+    if line.starts_with('[') && line.ends_with(']') {
+      section = match line.to_ascii_lowercase().as_str() {
+        "[interface]" => {
+          seen_interface = true;
+          "interface"
+        }
+        "[peer]" => {
+          seen_peer = true;
+          "peer"
+        }
+        _ => "",
+      };
+      continue;
+    }
+    let Some((key, value)) = line.split_once('=') else {
+      continue;
+    };
+    let key = key.trim().to_ascii_lowercase();
+    let value = value.trim().trim_matches('"').trim();
+    if value.is_empty() {
+      continue;
+    }
+    match (section, key.as_str()) {
+      ("interface", "privatekey") => private_key = value.to_string(),
+      ("interface", "address") => address = split_csv_list(value),
+      ("interface", "dns") => dns = split_csv_list(value),
+      ("peer", "publickey") => peer_public_key = value.to_string(),
+      ("peer", "presharedkey") => peer_preshared_key = Some(value.to_string()),
+      ("peer", "allowedips") => allowed_ips = split_csv_list(value),
+      ("peer", "endpoint") => endpoint = value.to_string(),
+      ("peer", "persistentkeepalive") => {
+        if let Ok(secs) = value.parse::<u16>() {
+          if secs > 0 {
+            persistent_keepalive_secs = Some(secs);
+          }
+        } else {
+          return Err(format!("PersistentKeepalive 无效: {value}"));
+        }
+      }
+      _ => {}
+    }
+  }
+
+  if !seen_interface {
+    return Err("配置文件缺少 [Interface] 段".to_string());
+  }
+  if !seen_peer {
+    return Err("配置文件缺少 [Peer] 段".to_string());
+  }
+  if private_key.is_empty() {
+    return Err("[Interface] 缺少 PrivateKey".to_string());
+  }
+  if peer_public_key.is_empty() {
+    return Err("[Peer] 缺少 PublicKey".to_string());
+  }
+  if endpoint.is_empty() {
+    return Err("[Peer] 缺少 Endpoint".to_string());
+  }
+  if allowed_ips.is_empty() {
+    allowed_ips = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+  }
+
+  let profile = VpnProfile {
+    id: String::new(),
+    name: name.trim().to_string(),
+    private_key,
+    public_key: String::new(),
+    address,
+    dns,
+    peer_public_key,
+    peer_preshared_key,
+    endpoint,
+    allowed_ips,
+    persistent_keepalive_secs,
+    created_at_ms: 0,
+  };
+  validate_vpn_profile(&profile)?;
+  Ok(profile)
+}
+
+/// Parse a `wg://` URI. Format: `wg://<base64url(.conf text)>[#<name>]`.
+/// The fragment (percent-decoded) is used as the profile name when present.
+pub fn parse_wireguard_uri(uri: &str) -> Result<VpnProfile, String> {
+  let rest = uri
+    .trim()
+    .strip_prefix("wg://")
+    .ok_or_else(|| "链接必须以 wg:// 开头".to_string())?;
+  let (payload, name) = match rest.split_once('#') {
+    Some((p, frag)) => (p, percent_decode(frag.trim())),
+    None => (rest, String::new()),
+  };
+  let payload = payload.trim();
+  if payload.is_empty() {
+    return Err("wg:// 链接缺少配置内容".to_string());
+  }
+  let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    .decode(payload.as_bytes())
+    .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload.as_bytes()))
+    .map_err(|_| "wg:// 链接内容不是有效的 Base64".to_string())?;
+  let text = String::from_utf8(bytes).map_err(|_| "wg:// 链接内容不是有效的 UTF-8 文本".to_string())?;
+  let name = if name.is_empty() {
+    "导入的 VPN".to_string()
+  } else {
+    name
+  };
+  parse_wireguard_conf(&text, &name)
+}
+
+/// Build a sing-box config for one VPN profile.
+///
+/// Inbounds: a local mixed proxy on 127.0.0.1:`local_port` (readiness probe
+/// and a usable local proxy) and, when `use_tun` is true, a TUN inbound
+/// with auto_route so all device traffic goes through the tunnel.
+/// Outbounds: the WireGuard peer (`vpn`) plus `direct` fallback.
+/// TUN needs elevated privileges (admin/root); without them sing-box exits
+/// and `start_vpn` surfaces the error — retry with `use_tun = false`.
+#[cfg(any(desktop, test))]
+pub fn build_vpn_config(profile: &VpnProfile, use_tun: bool, local_port: u16) -> Value {
+  let mut inbounds = vec![json!({
+    "type": "mixed",
+    "tag": "in_vpn_local",
+    "listen": "127.0.0.1",
+    "listen_port": local_port,
+  })];
+  if use_tun {
+    inbounds.push(json!({
+      "type": "tun",
+      "tag": "in_vpn_tun",
+      "address": profile.address,
+      "mtu": 1400,
+      "auto_route": true,
+      "strict_route": false,
+    }));
+  }
+
+  let mut wg = serde_json::Map::new();
+  wg.insert("type".to_string(), json!("wireguard"));
+  wg.insert("tag".to_string(), json!("vpn"));
+  let (server, server_port) = parse_endpoint(&profile.endpoint)
+    .unwrap_or_else(|_| (profile.endpoint.clone(), 51820));
+  wg.insert("server".to_string(), json!(server));
+  wg.insert("server_port".to_string(), json!(server_port));
+  wg.insert("local_address".to_string(), json!(profile.address));
+  wg.insert("private_key".to_string(), json!(profile.private_key));
+  wg.insert("peer_public_key".to_string(), json!(profile.peer_public_key));
+  wg.insert("allowed_ips".to_string(), json!(profile.allowed_ips));
+  wg.insert("mtu".to_string(), json!(1400));
+  if let Some(psk) = profile.peer_preshared_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    wg.insert("preshared_key".to_string(), json!(psk));
+  }
+  if let Some(keepalive) = profile.persistent_keepalive_secs.filter(|s| *s > 0) {
+    wg.insert("persistent_keepalive".to_string(), json!(keepalive));
+  }
+
+  let dns_servers: Vec<String> = if profile.dns.is_empty() {
+    vec!["1.1.1.1".to_string()]
+  } else {
+    profile.dns.clone()
+  };
+  json!({
+    "log": { "level": "error" },
+    "inbounds": inbounds,
+    "outbounds": [
+      Value::Object(wg),
+      { "type": "direct", "tag": "direct" },
+    ],
+    "route": {
+      "rules": [{ "inbound": ["in_vpn_local", "in_vpn_tun"], "outbound": "vpn" }],
+      "final": "vpn",
+    },
+    "dns": {
+      "servers": [{ "tag": "vpn_dns", "address": dns_servers[0], "detour": "vpn" }],
+      "final": "vpn_dns",
+    },
+  })
+}
+
 pub fn build_manual_proxy_outbound(
   raw_url: &str,
   tag: &str,
@@ -1564,6 +1923,7 @@ mod desktop_runtime {
   }
 
   pub fn shutdown_all() {
+    shutdown_vpn();
     if let Some(lock) = CHILD_STATE.get() {
       if let Ok(mut guard) = lock.lock() {
         if let Some(mut managed) = guard.take() {
@@ -1587,6 +1947,169 @@ mod desktop_runtime {
         *w = None;
       }
     }
+  }
+
+  // ---- Integrated VPN (WireGuard via a dedicated sing-box sidecar) ----
+  //
+  // The VPN runs in its OWN sing-box process, separate from the proxy-pool
+  // sidecar above (CHILD_STATE). Starting/stopping the VPN therefore never
+  // restarts or disturbs the running proxy pools.
+
+  struct VpnManaged {
+    config_hash: String,
+    child: Child,
+    profile_id: String,
+    profile_name: String,
+    endpoint: String,
+    started_at_ms: u64,
+    use_tun: bool,
+    local_port: u16,
+  }
+
+  static VPN_CHILD_STATE: OnceLock<Mutex<Option<VpnManaged>>> = OnceLock::new();
+
+  pub fn vpn_status() -> VpnStatus {
+    let snapshot = VPN_CHILD_STATE.get().and_then(|m| {
+      m.lock().ok().and_then(|g| {
+        g.as_ref().map(|v| {
+          (
+            v.profile_id.clone(),
+            v.profile_name.clone(),
+            v.endpoint.clone(),
+            v.started_at_ms,
+            v.use_tun,
+            v.local_port,
+          )
+        })
+      })
+    });
+    match snapshot {
+      Some((profile_id, profile_name, endpoint, started_at_ms, use_tun, local_port)) => {
+        VpnStatus {
+          up: true,
+          profile_id: Some(profile_id),
+          profile_name: Some(profile_name),
+          endpoint: Some(endpoint),
+          started_at_ms: Some(started_at_ms),
+          use_tun,
+          local_port: Some(local_port),
+          last_handshake_ms: None,
+        }
+      }
+      None => VpnStatus::default(),
+    }
+  }
+
+  pub fn shutdown_vpn() {
+    if let Some(lock) = VPN_CHILD_STATE.get() {
+      if let Ok(mut guard) = lock.lock() {
+        if let Some(mut managed) = guard.take() {
+          let _ = managed.child.kill();
+          let _ = managed.child.wait();
+        }
+      }
+    }
+  }
+
+  fn check_vpn_config(bin: &PathBuf, config_path: &PathBuf) -> Result<(), String> {
+    let output = Command::new(bin)
+      .arg("check")
+      .arg("-c")
+      .arg(config_path)
+      .stdin(Stdio::null())
+      .output()
+      .map_err(|e| format!("校验 VPN 配置失败: {e}"))?;
+    if output.status.success() {
+      return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if detail.is_empty() {
+      "sing-box 拒绝了生成的 VPN 配置".to_string()
+    } else {
+      format!(
+        "sing-box 拒绝了生成的 VPN 配置: {}",
+        detail.chars().take(300).collect::<String>()
+      )
+    })
+  }
+
+  pub async fn start_vpn(
+    app: &AppHandle,
+    profile: &VpnProfile,
+    use_tun: bool,
+  ) -> Result<VpnStatus, String> {
+    validate_vpn_profile(profile)?;
+    let mut hasher = Sha256::new();
+    hasher.update(profile.id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(if use_tun { b"1" } else { b"0" });
+    hasher.update(b"|");
+    hasher.update(profile.private_key.as_bytes());
+    hasher.update(b"|");
+    hasher.update(profile.endpoint.as_bytes());
+    hasher.update(b"|");
+    hasher.update(profile.address.join(",").as_bytes());
+    hasher.update(b"|");
+    hasher.update(profile.allowed_ips.join(",").as_bytes());
+    let next_hash = format!("{:x}", hasher.finalize());
+
+    {
+      let lock = VPN_CHILD_STATE.get_or_init(|| Mutex::new(None));
+      if let Ok(mut guard) = lock.lock() {
+        if let Some(ref mut existing) = *guard {
+          if existing.config_hash == next_hash && matches!(existing.child.try_wait(), Ok(None)) {
+            return Ok(vpn_status());
+          }
+          let _ = existing.child.kill();
+          let _ = existing.child.wait();
+          *guard = None;
+        }
+      }
+    }
+
+    let bin = resolve_singbox_binary()?;
+    let local_port = *allocate_free_ports(1)?
+      .first()
+      .ok_or_else(|| "分配 VPN 本地端口失败".to_string())?;
+    let cfg_json = build_vpn_config(profile, use_tun, local_port);
+    let cfg_path = runtime_dir(app)?.join("sing-box-vpn.json");
+    let cfg_bytes =
+      serde_json::to_vec_pretty(&cfg_json).map_err(|e| format!("序列化 VPN 配置失败: {e}"))?;
+    std::fs::write(&cfg_path, cfg_bytes).map_err(|e| format!("写入 VPN 配置失败: {e}"))?;
+    check_vpn_config(&bin, &cfg_path)?;
+
+    let mut child = spawn_singbox_process(&bin, &cfg_path)?;
+    if let Err(err) = wait_port_ready(local_port, &mut child).await {
+      let _ = child.kill();
+      let _ = child.wait();
+      if use_tun {
+        return Err(format!(
+          "{err}（TUN 模式需要管理员权限；可改用不开启 TUN 的模式重试）"
+        ));
+      }
+      return Err(err);
+    }
+
+    let started_at_ms = crate::storage::now_ms();
+    let lock = VPN_CHILD_STATE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+      *guard = Some(VpnManaged {
+        config_hash: next_hash,
+        child,
+        profile_id: profile.id.clone(),
+        profile_name: profile.name.clone(),
+        endpoint: profile.endpoint.clone(),
+        started_at_ms,
+        use_tun,
+        local_port,
+      });
+    }
+    Ok(vpn_status())
+  }
+
+  pub fn stop_vpn() -> VpnStatus {
+    shutdown_vpn();
+    VpnStatus::default()
   }
 
   pub fn get_pool_local_nodes(pool_id: &str) -> Vec<PoolLocalNode> {
@@ -2066,7 +2589,8 @@ mod desktop_runtime {
 #[allow(unused_imports)]
 pub use desktop_runtime::{
   get_chained_account_proxy, get_pool_local_nodes, get_pool_local_proxies, get_relay_local_proxy,
-  probe_chained_proxy_temp, shutdown_all, sync_pools, sync_runtime, test_subscription_nodes_temp,
+  probe_chained_proxy_temp, shutdown_all, start_vpn, stop_vpn, sync_pools, sync_runtime,
+  test_subscription_nodes_temp, vpn_status,
 };
 
 #[cfg(not(desktop))]
@@ -2102,6 +2626,25 @@ pub async fn probe_chained_proxy_temp(
 
 #[cfg(not(desktop))]
 pub fn shutdown_all() {}
+
+#[cfg(not(desktop))]
+pub fn vpn_status() -> VpnStatus {
+  VpnStatus::default()
+}
+
+#[cfg(not(desktop))]
+pub async fn start_vpn(
+  _app: &tauri::AppHandle,
+  _profile: &VpnProfile,
+  _use_tun: bool,
+) -> Result<VpnStatus, String> {
+  Err("VPN 仅支持桌面端（macOS / Windows / Linux），移动端没有内置 sing-box sidecar".to_string())
+}
+
+#[cfg(not(desktop))]
+pub fn stop_vpn() -> VpnStatus {
+  VpnStatus::default()
+}
 
 #[cfg(all(test, desktop))]
 mod tests {
@@ -2344,6 +2887,62 @@ default            192.168.1.1        UGScIg                en0
         .unwrap();
       let _ = std::fs::remove_file(&tmp);
       assert!(status.success(), "sing-box check failed for 2-hop chain config");
+    }
+  }
+
+  #[test]
+  fn vpn_wireguard_conf_parse_and_config_build() {
+    let (priv_key, pub_key) = generate_wireguard_keypair();
+    assert_eq!(derive_wireguard_public_key(&priv_key).unwrap(), pub_key);
+    let conf = format!(
+      "[Interface]\nPrivateKey = {priv_key}\nAddress = 10.8.0.2/32\nDNS = 1.1.1.1, 8.8.8.8\n\n[Peer]\nPublicKey = {pub_key}\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n"
+    );
+    let mut profile = parse_wireguard_conf(&conf, "测试 VPN").unwrap();
+    assert_eq!(profile.address, vec!["10.8.0.2/32"]);
+    assert_eq!(profile.dns, vec!["1.1.1.1", "8.8.8.8"]);
+    assert_eq!(profile.endpoint, "vpn.example.com:51820");
+    assert_eq!(profile.persistent_keepalive_secs, Some(25));
+    profile.id = "vpn_test".to_string();
+    let cfg = build_vpn_config(&profile, true, 28123);
+    assert_eq!(cfg["outbounds"][0]["type"], json!("wireguard"));
+    assert_eq!(cfg["outbounds"][0]["server"], json!("vpn.example.com"));
+    assert_eq!(cfg["outbounds"][0]["server_port"], json!(51820));
+    assert_eq!(cfg["outbounds"][0]["persistent_keepalive"], json!(25));
+    assert_eq!(cfg["inbounds"][0]["tag"], json!("in_vpn_local"));
+    assert_eq!(cfg["inbounds"][1]["type"], json!("tun"));
+    assert_eq!(cfg["route"]["final"], json!("vpn"));
+    let cfg_no_tun = build_vpn_config(&profile, false, 28124);
+    assert_eq!(cfg_no_tun["inbounds"].as_array().unwrap().len(), 1);
+
+    // wg:// URI round-trip (base64url conf + #name).
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(conf.as_bytes());
+    let from_uri = parse_wireguard_uri(&format!("wg://{encoded}#%E6%B5%8B%E8%AF%95")).unwrap();
+    assert_eq!(from_uri.name, "测试");
+    assert_eq!(from_uri.peer_public_key, pub_key);
+
+    // Invalid inputs are rejected with clear errors.
+    assert!(parse_wireguard_conf("[Interface]\nPrivateKey = abc\n", "x").is_err());
+    assert!(parse_wireguard_conf("[Peer]\nPublicKey = aGVsbG8=\n", "x").is_err());
+    assert!(parse_wireguard_uri("wg://!!!").is_err());
+    assert!(parse_wireguard_uri("https://example.com/x.conf").is_err());
+    let mut bad = profile.clone();
+    bad.endpoint = "vpn.example.com".to_string();
+    assert!(validate_vpn_profile(&bad).is_err());
+    let mut bad_key = profile.clone();
+    bad_key.private_key = "not-a-key".to_string();
+    assert!(validate_vpn_profile(&bad_key).is_err());
+
+    if let Ok(bin) = desktop_runtime::resolve_singbox_binary() {
+      let tmp = std::env::temp_dir().join(format!("singbox-vpn-{}.json", uuid::Uuid::new_v4()));
+      std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+      let status = std::process::Command::new(&bin)
+        .arg("check")
+        .arg("-c")
+        .arg(&tmp)
+        .status()
+        .unwrap();
+      let _ = std::fs::remove_file(&tmp);
+      assert!(status.success(), "sing-box check failed for generated VPN config");
     }
   }
 }

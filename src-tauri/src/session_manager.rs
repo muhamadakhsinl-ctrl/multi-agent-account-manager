@@ -10,6 +10,7 @@ use crate::providers::is_verified_callback_origin;
 #[cfg(desktop)]
 use crate::site_adapters::SiteAdapterConfig;
 use crate::site_adapters::{self, SiteAdaptersSnapshot};
+use crate::singbox_sidecar::VpnStatus;
 use crate::storage::GroupChatMessage;
 use crate::storage::GroupThreadBinding;
 use crate::storage::{
@@ -19,7 +20,7 @@ use crate::storage::{
   CueDirectChatRecord, CustomProviderRecord, DirectApprovalRequest, DirectChatTopic,
   ExternalAgentKind, ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment, GroupMemberRole,
   GroupReplyStatus, GroupSharedSkill, GroupWorkflowMode, PromptTemplate, ProxyPool, QuotaDetail,
-  SubscriptionNode,
+  SubscriptionNode, VpnProfile,
 };
 use serde::Serialize;
 #[cfg(desktop)]
@@ -4325,6 +4326,10 @@ pub struct ManagerSnapshot {
   pub external_agents: Vec<ExternalAgentRecord>,
   pub cue_direct_chats: Vec<CueDirectChatRecord>,
   pub proxy_pools: Vec<ProxyPool>,
+  #[serde(default)]
+  pub vpn_profiles: Vec<VpnProfile>,
+  #[serde(default)]
+  pub vpn_status: Option<VpnStatus>,
   pub account_errors: Vec<AccountPageError>,
   pub cue_browser_waiting_uuid: Option<String>,
   pub hark_browser_waiting_uuid: Option<String>,
@@ -5492,6 +5497,8 @@ impl SessionManager {
       external_agents: locked.store.external_agents.clone(),
       cue_direct_chats: locked.store.cue_direct_chats.clone(),
       proxy_pools: locked.store.proxy_pools.clone(),
+      vpn_profiles: locked.store.vpn_profiles.clone(),
+      vpn_status: Some(crate::singbox_sidecar::vpn_status()),
       account_errors,
       cue_browser_waiting_uuid: locked.cue_browser_waiting_uuid.clone(),
       hark_browser_waiting_uuid: locked.hark_browser_waiting_uuid.clone(),
@@ -6493,6 +6500,7 @@ impl SessionManager {
         proxy_via_relay: effective_via_relay,
         proxy_pool_id: clean_pool_id.clone(),
         proxy_pool_node_id: clean_pool_node_id.clone(),
+        vpn_profile_id: None,
         timezone,
         avatar_url: None,
         quota_text: None,
@@ -7074,6 +7082,176 @@ impl SessionManager {
     };
 
     let _ = self.sync_singbox_runtime(app).await;
+    Ok(snap)
+  }
+
+
+  // ---- Integrated VPN (WireGuard via sing-box sidecar) ----
+  //
+  // Profiles live in the local JSON store next to proxy pools
+  // (`store.vpn_profiles`). Private keys are stored in plaintext, the same
+  // as proxy passwords in SubscriptionNode.outbound — see INDONESIAN-VPN-NOTES.md.
+
+  pub async fn save_vpn_profile(
+    &self,
+    app: &AppHandle,
+    mut profile: VpnProfile,
+  ) -> Result<ManagerSnapshot, String> {
+    crate::singbox_sidecar::validate_vpn_profile(&profile)?;
+    profile.public_key =
+      crate::singbox_sidecar::derive_wireguard_public_key(&profile.private_key)?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let id = profile.id.trim().to_string();
+      if id.is_empty() {
+        profile.id = Uuid::new_v4().to_string();
+        profile.created_at_ms = now_ms();
+        locked.store.vpn_profiles.push(profile);
+      } else {
+        profile.id = id;
+        if let Some(pos) = locked
+          .store
+          .vpn_profiles
+          .iter()
+          .position(|p| p.id == profile.id)
+        {
+          if locked.store.vpn_profiles[pos].created_at_ms > 0 {
+            profile.created_at_ms = locked.store.vpn_profiles[pos].created_at_ms;
+          }
+          locked.store.vpn_profiles[pos] = profile;
+        } else {
+          if profile.created_at_ms == 0 {
+            profile.created_at_ms = now_ms();
+          }
+          locked.store.vpn_profiles.push(profile);
+        }
+      }
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    let _ = app;
+    Ok(snap)
+  }
+
+  pub async fn import_vpn_profile(
+    &self,
+    app: &AppHandle,
+    raw: &str,
+    name: Option<&str>,
+  ) -> Result<VpnProfile, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+      return Err("请粘贴 WireGuard 配置 (.conf) 或 wg:// 链接".to_string());
+    }
+    let mut profile = if trimmed.starts_with("wg://") {
+      crate::singbox_sidecar::parse_wireguard_uri(trimmed)?
+    } else {
+      crate::singbox_sidecar::parse_wireguard_conf(trimmed, name.unwrap_or("导入的 VPN"))?
+    };
+    profile.public_key =
+      crate::singbox_sidecar::derive_wireguard_public_key(&profile.private_key)?;
+    profile.id = Uuid::new_v4().to_string();
+    profile.created_at_ms = now_ms();
+    {
+      let mut locked = self.inner.lock().await;
+      locked.store.vpn_profiles.push(profile.clone());
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+    }
+    let _ = app;
+    Ok(profile)
+  }
+
+  pub async fn delete_vpn_profile(
+    &self,
+    app: &AppHandle,
+    profile_id: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    if crate::singbox_sidecar::vpn_status()
+      .profile_id
+      .as_deref()
+      == Some(profile_id)
+    {
+      let _ = crate::singbox_sidecar::stop_vpn();
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.store.vpn_profiles.retain(|p| p.id != profile_id);
+      for acc in &mut locked.store.accounts {
+        if acc.vpn_profile_id.as_deref() == Some(profile_id) {
+          acc.vpn_profile_id = None;
+        }
+      }
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    let _ = app;
+    Ok(snap)
+  }
+
+  pub async fn start_vpn(
+    &self,
+    app: &AppHandle,
+    profile_id: &str,
+    use_tun: bool,
+  ) -> Result<VpnStatus, String> {
+    let profile = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .vpn_profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .cloned()
+        .ok_or_else(|| "未找到指定的 VPN 配置".to_string())?
+    };
+    crate::singbox_sidecar::start_vpn(app, &profile, use_tun).await
+  }
+
+  pub async fn stop_vpn(&self) -> Result<VpnStatus, String> {
+    Ok(crate::singbox_sidecar::stop_vpn())
+  }
+
+  pub async fn get_vpn_status(&self) -> VpnStatus {
+    crate::singbox_sidecar::vpn_status()
+  }
+
+  /// Bind (or unbind with `None`) a VPN profile to one account, mirroring
+  /// the `proxy_pool_id` binding. The binding is recorded per account;
+  /// actual traffic routing is device-wide via the TUN inbound when the VPN
+  /// is up (or via the VPN local proxy at 127.0.0.1:`local_port`).
+  pub async fn set_account_vpn_profile(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    vpn_profile_id: Option<&str>,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id =
+      ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| "无效的账号 UUID".to_string())?;
+    let clean = vpn_profile_id.map(str::trim).filter(|s| !s.is_empty());
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      if let Some(pid) = clean {
+        if !locked.store.vpn_profiles.iter().any(|p| p.id == pid) {
+          return Err("所选 VPN 配置不存在".to_string());
+        }
+      }
+      let index = locked
+        .store
+        .accounts
+        .iter()
+        .position(|a| a.provider_id == provider_id && a.uuid == uuid)
+        .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
+      locked.store.accounts[index].vpn_profile_id = clean.map(ToString::to_string);
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    let _ = app;
     Ok(snap)
   }
 
@@ -24976,6 +25154,7 @@ mod tests {
       proxy_via_relay: false,
       proxy_pool_id: None,
       proxy_pool_node_id: None,
+      vpn_profile_id: None,
       timezone: None,
       avatar_url: None,
       quota_text: None,
@@ -25018,6 +25197,7 @@ mod tests {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      vpn_profiles: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
@@ -25112,6 +25292,7 @@ mod tests {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      vpn_profiles: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
@@ -25348,6 +25529,7 @@ mod tests {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      vpn_profiles: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
@@ -25983,6 +26165,7 @@ mod tests {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      vpn_profiles: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
@@ -26122,6 +26305,7 @@ mod tests {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      vpn_profiles: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),
@@ -26330,6 +26514,7 @@ mod tests {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      vpn_profiles: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: Vec::new(),
       settings: AppSettings::default(),

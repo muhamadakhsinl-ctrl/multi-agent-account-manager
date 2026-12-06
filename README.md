@@ -1,5 +1,7 @@
 # 叠号（Multi-Agent Account Manager）
 
+> 📖 [Bahasa Indonesia](README.id.md) · 本文件为中文版
+
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
 ## 加入「叠号」AI 交流群

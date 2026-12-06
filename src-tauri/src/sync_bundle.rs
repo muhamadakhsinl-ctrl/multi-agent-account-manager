@@ -2149,6 +2149,7 @@ mod tests {
         proxy_via_relay: false,
         proxy_pool_id: None,
         proxy_pool_node_id: None,
+        vpn_profile_id: None,
         timezone: Some("America/New_York".to_string()),
         avatar_url: None,
         quota_text: None,

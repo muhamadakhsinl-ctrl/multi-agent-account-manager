@@ -297,6 +297,42 @@ fn default_proxy_pool_bypass_tun() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VpnProfile {
+  pub id: String,
+  pub name: String,
+  /// Base64 WireGuard private key (32 bytes). Stored in plaintext in the
+  /// local JSON store, same as proxy passwords in SubscriptionNode.outbound.
+  pub private_key: String,
+  /// Base64 WireGuard public key derived from `private_key` (display only).
+  #[serde(default)]
+  pub public_key: String,
+  /// Local tunnel addresses, e.g. ["10.8.0.2/32"].
+  #[serde(default)]
+  pub address: Vec<String>,
+  /// DNS servers used while the VPN is up, e.g. ["1.1.1.1"].
+  #[serde(default)]
+  pub dns: Vec<String>,
+  /// Peer (server) base64 public key.
+  #[serde(default)]
+  pub peer_public_key: String,
+  /// Peer (server) base64 preshared key, optional.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub peer_preshared_key: Option<String>,
+  /// Peer endpoint "host:port".
+  #[serde(default)]
+  pub endpoint: String,
+  /// Allowed IPs routed through the peer, e.g. ["0.0.0.0/0", "::/0"].
+  #[serde(default)]
+  pub allowed_ips: Vec<String>,
+  /// PersistentKeepalive in seconds, optional (0 / None = disabled).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub persistent_keepalive_secs: Option<u16>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProxyPool {
   pub id: String,
   pub name: String,
@@ -351,6 +387,8 @@ pub struct AccountRecord {
   pub proxy_pool_id: Option<String>,
   #[serde(default)]
   pub proxy_pool_node_id: Option<String>,
+  #[serde(default)]
+  pub vpn_profile_id: Option<String>,
   #[serde(default)]
   pub timezone: Option<String>,
   #[serde(default)]
@@ -680,6 +718,8 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub proxy_pools: Vec<ProxyPool>,
   #[serde(default)]
+  pub vpn_profiles: Vec<VpnProfile>,
+  #[serde(default)]
   pub custom_providers: Vec<CustomProviderRecord>,
   #[serde(default = "default_prompt_templates")]
   pub prompt_templates: Vec<PromptTemplate>,
@@ -698,6 +738,7 @@ impl Default for AccountsStoreFile {
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
       proxy_pools: Vec::new(),
+      vpn_profiles: Vec::new(),
       custom_providers: Vec::new(),
       prompt_templates: default_prompt_templates(),
       settings: AppSettings::default(),
@@ -1002,8 +1043,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       } else {
         None
       };
-      let proxy_via_relay = if proxy_pool_id.is_none() && proxy_url.is_some() {
-        item_obj
+      let vpn_profile_id = item_obj
+        .get("vpnProfileId")
+        .or_else(|| item_obj.get("vpn_profile_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+      let proxy_via_relay = if proxy_pool_id.is_none() && proxy_url.is_some() {        item_obj
           .get("proxyViaRelay")
           .or_else(|| item_obj.get("proxy_via_relay"))
           .and_then(|v| v.as_bool())
@@ -1039,6 +1086,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         proxy_via_relay,
         proxy_pool_id,
         proxy_pool_node_id,
+        vpn_profile_id,
         timezone,
         avatar_url,
         quota_text,
@@ -1849,6 +1897,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     .and_then(|v| serde_json::from_value::<Vec<ProxyPool>>(v.clone()).ok())
     .unwrap_or_default();
 
+  let vpn_profiles = root
+    .get("vpnProfiles")
+    .or_else(|| root.get("vpn_profiles"))
+    .and_then(|v| serde_json::from_value::<Vec<VpnProfile>>(v.clone()).ok())
+    .unwrap_or_default();
+
   let prompt_templates = root
     .get("promptTemplates")
     .or_else(|| root.get("prompt_templates"))
@@ -1865,6 +1919,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       external_agents,
       cue_direct_chats,
       proxy_pools,
+      vpn_profiles,
       custom_providers,
       prompt_templates,
       settings,

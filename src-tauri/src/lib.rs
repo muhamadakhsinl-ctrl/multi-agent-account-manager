@@ -710,19 +710,34 @@ async fn set_app_language(
   if webview.label() != "manager" {
     return Err("Only the account manager can change the app language".to_string());
   }
-  let english = match language.as_str() {
-    "en" => true,
-    "zh-CN" => false,
-    _ => return Err("Unsupported app language".to_string()),
+  // Mobile only distinguishes English vs Chinese UI; Indonesian falls back
+  // to the Chinese strings there (same as before for unsupported languages).
+  let english = language.as_str() == "en";
+  let indonesian = language.as_str() == "id";
+  if !english && !indonesian && language.as_str() != "zh-CN" {
+    return Err("Unsupported app language".to_string());
+  }
+  let (toggle, quit, tooltip): (&str, &str, &str) = if english {
+    (
+      "Show / Hide Window",
+      "Quit 叠号",
+      "叠号 · AI Account Manager",
+    )
+  } else if indonesian {
+    (
+      "Tampilkan / Sembunyikan Jendela",
+      "Keluar dari 叠号",
+      "叠号 · Manajer Akun AI",
+    )
+  } else {
+    (
+      "显示 / 隐藏窗口",
+      "退出叠号",
+      "叠号 · AI 助手账号切换器",
+    )
   };
-
   #[cfg(desktop)]
   {
-    let (toggle, quit, tooltip) = if english {
-      ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
-    } else {
-      ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
-    };
     let items = app.state::<TrayItems>();
     items.toggle.set_text(toggle).map_err(|err| err.to_string())?;
     items.quit.set_text(quit).map_err(|err| err.to_string())?;
@@ -767,6 +782,103 @@ async fn trigger_quota_sync(
 ) -> Result<ManagerSnapshot, String> {
   mgr.trigger_silent_sync(&app, true).await;
   Ok(mgr.get_snapshot().await)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VpnKeypair {
+  private_key: String,
+  public_key: String,
+}
+
+#[tauri::command]
+async fn generate_vpn_keypair() -> Result<VpnKeypair, String> {
+  let (private_key, public_key) = singbox_sidecar::generate_wireguard_keypair();
+  Ok(VpnKeypair {
+    private_key,
+    public_key,
+  })
+}
+
+#[tauri::command]
+async fn save_vpn_profile(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  profile: storage::VpnProfile,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以配置 VPN".to_string());
+  }
+  mgr.save_vpn_profile(&app, profile).await
+}
+
+#[tauri::command]
+async fn import_vpn_profile(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  raw: String,
+  name: Option<String>,
+) -> Result<storage::VpnProfile, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以导入 VPN 配置".to_string());
+  }
+  mgr.import_vpn_profile(&app, &raw, name.as_deref()).await
+}
+
+#[tauri::command]
+async fn delete_vpn_profile(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  profile_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以删除 VPN 配置".to_string());
+  }
+  mgr.delete_vpn_profile(&app, &profile_id).await
+}
+
+#[tauri::command]
+async fn start_vpn(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  profile_id: String,
+  use_tun: bool,
+) -> Result<singbox_sidecar::VpnStatus, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以启动 VPN".to_string());
+  }
+  mgr.start_vpn(&app, &profile_id, use_tun).await
+}
+
+#[tauri::command]
+async fn stop_vpn(mgr: State<'_, Arc<SessionManager>>) -> Result<singbox_sidecar::VpnStatus, String> {
+  mgr.stop_vpn().await
+}
+
+#[tauri::command]
+async fn get_vpn_status(mgr: State<'_, Arc<SessionManager>>) -> Result<singbox_sidecar::VpnStatus, String> {
+  Ok(mgr.get_vpn_status().await)
+}
+
+#[tauri::command]
+async fn set_account_vpn_profile(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  vpn_profile_id: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以绑定账号 VPN".to_string());
+  }
+  mgr
+    .set_account_vpn_profile(&app, &provider_id, &uuid, vpn_profile_id.as_deref())
+    .await
 }
 
 #[tauri::command]
@@ -2068,6 +2180,14 @@ pub fn run() {
       save_proxy_pool,
       delete_proxy_pool,
       test_proxy_pool,
+      generate_vpn_keypair,
+      save_vpn_profile,
+      import_vpn_profile,
+      delete_vpn_profile,
+      start_vpn,
+      stop_vpn,
+      get_vpn_status,
+      set_account_vpn_profile,
       check_accounts_proxy_health,
       copy_account_cookie,
       import_account_cookies,

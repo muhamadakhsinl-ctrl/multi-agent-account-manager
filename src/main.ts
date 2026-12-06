@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
+import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml, type AppLanguage } from "./i18n";
 
 function localizeProviderName(prov: Pick<ProviderInfo, "name"> | null | undefined): string {
   const raw = prov?.name ?? "";
@@ -54,6 +54,8 @@ import type {
   SiteAdaptersSnapshot,
   SubscriptionNode,
   SyncImportSummary,
+  VpnProfile,
+  VpnStatus,
   ThemeMode,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -65,6 +67,7 @@ type AccountDraft = {
   proxyViaRelayDraft?: boolean;
   proxyPoolIdDraft: string;
   proxyPoolNodeIdDraft: string;
+  vpnProfileIdDraft: string;
   timezoneDraft: string;
   cookieDraft?: string;
   cookieImporting?: boolean;
@@ -211,6 +214,27 @@ type ModalMode =
       relaySaving?: boolean;
       relayError?: string;
       relaySavedMsg?: string;
+    }
+  | {
+      kind: "vpn";
+      selectedId: string | null;
+      nameDraft: string;
+      privateKeyDraft: string;
+      publicKeyDraft: string;
+      addressDraft: string;
+      dnsDraft: string;
+      peerPublicKeyDraft: string;
+      peerPresharedKeyDraft: string;
+      endpointDraft: string;
+      allowedIpsDraft: string;
+      keepaliveDraft: string;
+      useTunDraft: boolean;
+      importDraft: string;
+      editingId: string | null;
+      saving?: boolean;
+      error?: string;
+      confirmDeleteId?: string | null;
+      starting?: boolean;
     }
   | {
       kind: "group";
@@ -4779,6 +4803,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <select id="modal-language-select" class="modal-input setting-select">
               <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
               <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
+              <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
             </select>
           </label>
           <div class="notify-sound-panel">
@@ -4927,6 +4952,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ` : ""}
           ${!isMobile ? `
           <div class="setting-field">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("VPN（WireGuard）")}</span>
+              <button id="settings-open-vpn-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("管理 VPN ({0})", (state.vpnProfiles ?? []).length)}</button>
+            </div>
+            <div class="modal-hint">${tHtml("私钥以明文保存在本地配置文件中，与代理密码相同；请勿分享配置文件")}</div>
+          </div>
+          ` : `
+          <div class="setting-field">
+            <div class="modal-hint">${tHtml("VPN 仅支持桌面端，移动端没有内置 sing-box sidecar")}</div>
+          </div>
+          `}
+          ${!isMobile ? `
+          <div class="setting-field">
             <label class="setting-row" for="modal-proto-capture-checkbox">
               <span class="setting-label">${tHtml("协议接口抓包诊断（调试授权弹窗与上传）")}</span>
               <input id="modal-proto-capture-checkbox" class="setting-checkbox" type="checkbox" ${state.protocolCaptureEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -5071,6 +5109,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ).join("")}
           </div>
           <div class="modal-hint">${platform === "windows" ? t("通过 WebView2 原生接口按账号独立生效，留空则使用系统时区。") : t("文档加载前注入该账号独立页面，支持夏令时，留空则使用系统时区。")}</div>
+          ${!creating && !isMobilePlatform(platform) ? `
+            <label class="modal-desc" for="modal-vpn-select">${tHtml("账号 VPN")}</label>
+            <select id="modal-vpn-select" class="modal-input modal-select" ${saving ? "disabled" : ""}>
+              <option value="" ${!accountModal.vpnProfileIdDraft ? "selected" : ""}>${tHtml("不使用 VPN")}</option>
+              ${(state.vpnProfiles ?? [])
+                .map(
+                  (vp) =>
+                    `<option value="${escapeHtml(vp.id)}" ${accountModal.vpnProfileIdDraft === vp.id ? "selected" : ""}>${tHtml("VPN · {0}", escapeHtml(vp.name))}</option>`
+                )
+                .join("")}
+            </select>
+            <div class="modal-hint">${tHtml("VPN 绑定仅作记录；开启 TUN 后全部本机流量走 VPN")}</div>
+          ` : ""}
           ${!creating && (currentAcc?.providerId === "hark" || currentAcc?.providerId === "muse") ? `
             <label class="modal-check-row">
               <input id="modal-lightweight-toggle" class="setting-checkbox" type="checkbox" ${modal.lightweightChat ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -5828,6 +5879,94 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </div>
     `;
   }
+  if (modal.kind === "vpn") {
+    const vModal = modal;
+    const profiles = state.vpnProfiles ?? [];
+    const status = state.vpnStatus ?? null;
+    const saving = Boolean(vModal.saving);
+    const starting = Boolean(vModal.starting);
+    const busy = saving || starting;
+    const editing = vModal.editingId
+      ? profiles.find((p) => p.id === vModal.editingId) ?? null
+      : null;
+    const statusText = status?.up
+      ? `${t("VPN 已连接")}${status.profileName ? ` · ${status.profileName}` : ""}${status.endpoint ? ` · ${t("服务器：{0}", status.endpoint)}` : ""}${status.localPort ? ` · ${t("本地代理：127.0.0.1:{0}", status.localPort)}` : ""}`
+      : t("VPN 未连接");
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card">
+          <div class="modal-title">${tHtml("VPN（WireGuard）")}</div>
+          <div class="modal-desc">${escapeHtml(statusText)}</div>
+          ${profiles.length === 0 ? `<div class="modal-hint">${tHtml("尚未创建 VPN 配置")}</div>` : `
+            <div class="ext-agent-list">
+              ${profiles
+                .map((p) => {
+                  const active = status?.up && status.profileId === p.id;
+                  return `
+                    <div class="ext-agent-card">
+                      <div>
+                        <div>${escapeHtml(p.name)}${active ? ` · ${tHtml("VPN 已连接")}` : ""}</div>
+                        <div class="modal-hint">${escapeHtml(p.endpoint)}</div>
+                      </div>
+                      <div class="preset-chips">
+                        <button class="btn mini-test-btn" data-vpn-start="${escapeHtml(p.id)}" type="button" ${busy ? "disabled" : ""}>${active ? t("停止 VPN") : t("启动 VPN")}</button>
+                        <button class="btn mini-test-btn" data-vpn-edit="${escapeHtml(p.id)}" type="button" ${busy ? "disabled" : ""}>${tHtml("编辑")}</button>
+                        <button class="btn mini-test-btn" data-vpn-delete="${escapeHtml(p.id)}" type="button" ${busy ? "disabled" : ""}>${vModal.confirmDeleteId === p.id ? t("确认删除该 VPN 配置？") : t("删除")}</button>
+                      </div>
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+          `}
+          <label class="modal-desc" for="vpn-import-input">${tHtml("导入配置")}</label>
+          <textarea id="vpn-import-input" class="modal-textarea" rows="4" placeholder="${tHtml("粘贴 .conf 内容或 wg:// 链接")}" ${busy ? "disabled" : ""}>${escapeHtml(vModal.importDraft)}</textarea>
+          <div class="preset-chips">
+            <button id="vpn-import-btn" class="btn mini-test-btn" type="button" ${busy ? "disabled" : ""}>${tHtml("导入")}</button>
+            <button id="vpn-new-btn" class="btn mini-test-btn" type="button" ${busy ? "disabled" : ""}>${tHtml("+ 新建 VPN 配置")}</button>
+          </div>
+          ${editing || vModal.editingId === "" ? `
+          <div class="setting-field">
+            <label class="modal-desc" for="vpn-name-input">${tHtml("名称")}</label>
+            <input id="vpn-name-input" class="modal-input" maxlength="80" value="${escapeHtml(vModal.nameDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-desc" for="vpn-private-key-input">${tHtml("私钥")}</label>
+            <div class="proxy-input-row">
+              <input id="vpn-private-key-input" class="modal-input" value="${escapeHtml(vModal.privateKeyDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+              <button id="vpn-generate-key-btn" class="btn mini-test-btn" type="button" ${busy ? "disabled" : ""}>${tHtml("生成密钥对")}</button>
+            </div>
+            ${vModal.publicKeyDraft ? `<div class="modal-hint">${tHtml("公钥")}：${escapeHtml(vModal.publicKeyDraft)}</div>` : ""}
+            <label class="modal-desc" for="vpn-address-input">${tHtml("本端地址")}</label>
+            <input id="vpn-address-input" class="modal-input" placeholder="10.8.0.2/32" value="${escapeHtml(vModal.addressDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-desc" for="vpn-dns-input">${tHtml("DNS")}</label>
+            <input id="vpn-dns-input" class="modal-input" placeholder="1.1.1.1, 8.8.8.8" value="${escapeHtml(vModal.dnsDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-desc" for="vpn-peer-key-input">${tHtml("对方公钥")}</label>
+            <input id="vpn-peer-key-input" class="modal-input" value="${escapeHtml(vModal.peerPublicKeyDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-desc" for="vpn-psk-input">${tHtml("预共享密钥（可选）")}</label>
+            <input id="vpn-psk-input" class="modal-input" value="${escapeHtml(vModal.peerPresharedKeyDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-desc" for="vpn-endpoint-input">${tHtml("服务器地址（host:port）")}</label>
+            <input id="vpn-endpoint-input" class="modal-input" placeholder="vpn.example.com:51820" value="${escapeHtml(vModal.endpointDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-desc" for="vpn-allowed-input">${tHtml("AllowedIPs")}</label>
+            <input id="vpn-allowed-input" class="modal-input" placeholder="0.0.0.0/0, ::/0" value="${escapeHtml(vModal.allowedIpsDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-desc" for="vpn-keepalive-input">${tHtml("保活间隔（秒，可选）")}</label>
+            <input id="vpn-keepalive-input" class="modal-input" inputmode="numeric" value="${escapeHtml(vModal.keepaliveDraft)}" autocomplete="off" spellcheck="false" ${busy ? "disabled" : ""} />
+            <label class="modal-check-row">
+              <input id="vpn-tun-checkbox" class="setting-checkbox" type="checkbox" ${vModal.useTunDraft ? "checked" : ""} ${busy ? "disabled" : ""} />
+              <span>${tHtml("使用 TUN（全局流量）")}</span>
+            </label>
+            <div class="modal-hint">${tHtml("TUN 模式需要管理员权限，启动失败时可关闭 TUN 重试")}</div>
+          </div>
+          ` : ""}
+          <div class="modal-hint">${tHtml("私钥以明文保存在本地配置文件中，与代理密码相同；请勿分享配置文件")}</div>
+          ${vModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(vModal.error))}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${busy ? "disabled" : ""}>${tHtml("取消")}</button>
+            ${editing || vModal.editingId === "" ? `<button id="modal-confirm-btn" class="btn primary" type="button" ${busy ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>` : ""}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   if (modal.kind === "custom-provider") {
     const cpModal = modal;
     const saving = Boolean(cpModal.saving);
@@ -8173,7 +8312,7 @@ function isAsciiWordChar(ch: string | undefined): boolean {
   return Boolean(ch && /^[A-Za-z0-9_]$/.test(ch));
 }
 
-const ALL_MENTION_KEYWORDS = ["全体成员", "所有人", "全体", "all"];
+const ALL_MENTION_KEYWORDS = ["全体成员", "所有人", "全体", "all", "semua"];
 
 function memberProviderTag(providerId: string): string {
   if (providerId === "muse") return "Muse";
@@ -9396,6 +9535,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       proxyViaRelayDraft: false,
       proxyPoolIdDraft: "",
       proxyPoolNodeIdDraft: "",
+      vpnProfileIdDraft: "",
       timezoneDraft: "",
       cookieDraft: "",
     });
@@ -10576,7 +10716,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           {
             label: t("全体成员"),
             sub: t("向全部有效成员转发"),
-            insert: getLanguage() === "en" ? "all" : "全体成员",
+            insert: getLanguage() === "en" ? "all" : getLanguage() === "id" ? "semua" : "全体成员",
           },
           ...groupByMemberCategory(
             state,
@@ -10879,8 +11019,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "zh-CN" && value !== "en") return;
-    setLanguage(value);
+    if (value !== "zh-CN" && value !== "en" && value !== "id") return;
+    setLanguage(value as AppLanguage);
     void syncNativeLanguage();
     rerenderPreservingScroll();
     document.querySelector<HTMLSelectElement>("#modal-language-select")?.focus({ preventScroll: true });
@@ -11806,6 +11946,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#proxy-pool-btn")?.addEventListener("click", openProxyPoolModal);
   document.querySelector("#settings-open-proxy-pool-btn")?.addEventListener("click", openProxyPoolModal);
 
+  // ---- VPN modal (WireGuard via sing-box sidecar) ----
+  const openVpnModal = async () => {
+    const profiles = state.vpnProfiles ?? [];
+    const first = profiles[0] ?? null;
+    await setModal({
+      kind: "vpn",
+      selectedId: first ? first.id : null,
+      nameDraft: first ? first.name : "",
+      privateKeyDraft: first ? first.privateKey : "",
+      publicKeyDraft: first?.publicKey ?? "",
+      addressDraft: first ? first.address.join(", ") : "10.8.0.2/32",
+      dnsDraft: first ? first.dns.join(", ") : "1.1.1.1",
+      peerPublicKeyDraft: first ? first.peerPublicKey : "",
+      peerPresharedKeyDraft: first?.peerPresharedKey ?? "",
+      endpointDraft: first ? first.endpoint : "",
+      allowedIpsDraft: first ? first.allowedIps.join(", ") : "0.0.0.0/0, ::/0",
+      keepaliveDraft: first?.persistentKeepaliveSecs
+        ? String(first.persistentKeepaliveSecs)
+        : "25",
+      useTunDraft: true,
+      importDraft: "",
+      editingId: first ? first.id : null,
+    });
+  };
+  document.querySelector("#settings-open-vpn-btn")?.addEventListener("click", openVpnModal);
+
+
   if (modal.kind === "proxy-pool") {
     document.querySelector<HTMLInputElement>("#relay-enabled-checkbox")?.addEventListener("change", (ev) => {
       if (modal.kind !== "proxy-pool" || modal.relaySaving) return;
@@ -12221,6 +12388,194 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   }
 
+
+  if (modal.kind === "vpn") {
+    const fillVpnDrafts = (p: VpnProfile) => {
+      if (modal.kind !== "vpn") return;
+      modal.editingId = p.id;
+      modal.selectedId = p.id;
+      modal.nameDraft = p.name;
+      modal.privateKeyDraft = p.privateKey;
+      modal.publicKeyDraft = p.publicKey ?? "";
+      modal.addressDraft = p.address.join(", ");
+      modal.dnsDraft = p.dns.join(", ");
+      modal.peerPublicKeyDraft = p.peerPublicKey;
+      modal.peerPresharedKeyDraft = p.peerPresharedKey ?? "";
+      modal.endpointDraft = p.endpoint;
+      modal.allowedIpsDraft = p.allowedIps.join(", ");
+      modal.keepaliveDraft = p.persistentKeepaliveSecs
+        ? String(p.persistentKeepaliveSecs)
+        : "";
+      modal.error = undefined;
+      modal.confirmDeleteId = null;
+    };
+
+    document.querySelector<HTMLTextAreaElement>("#vpn-import-input")?.addEventListener("input", (ev) => {
+      if (modal.kind !== "vpn") return;
+      modal.importDraft = (ev.currentTarget as HTMLTextAreaElement).value;
+    });
+
+    document.querySelector("#vpn-import-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "vpn" || cur.saving || cur.starting) return;
+      const raw = cur.importDraft.trim();
+      if (!raw) {
+        cur.error = t("请粘贴 WireGuard 配置 (.conf) 或 wg:// 链接");
+        render();
+        return;
+      }
+      cur.saving = true;
+      cur.error = undefined;
+      render();
+      try {
+        const imported = await invoke<VpnProfile>("import_vpn_profile", { raw, name: null });
+        if (snapshot) {
+          snapshot = {
+            ...snapshot,
+            vpnProfiles: [
+              ...(snapshot.vpnProfiles ?? []).filter((p) => p.id !== imported.id),
+              imported,
+            ],
+          };
+        }
+        if (modal === cur) {
+          fillVpnDrafts(imported);
+          cur.importDraft = "";
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = String(err);
+      } finally {
+        cur.saving = false;
+        if (modal === cur) render();
+      }
+    });
+
+    document.querySelector("#vpn-new-btn")?.addEventListener("click", () => {
+      if (modal.kind !== "vpn" || modal.saving || modal.starting) return;
+      modal.editingId = "";
+      modal.nameDraft = `VPN ${(state.vpnProfiles ?? []).length + 1}`;
+      modal.privateKeyDraft = "";
+      modal.publicKeyDraft = "";
+      modal.addressDraft = "10.8.0.2/32";
+      modal.dnsDraft = "1.1.1.1";
+      modal.peerPublicKeyDraft = "";
+      modal.peerPresharedKeyDraft = "";
+      modal.endpointDraft = "";
+      modal.allowedIpsDraft = "0.0.0.0/0, ::/0";
+      modal.keepaliveDraft = "25";
+      modal.useTunDraft = true;
+      modal.error = undefined;
+      modal.confirmDeleteId = null;
+      render();
+    });
+
+    const bindVpnInput = (id: string, key: "nameDraft" | "privateKeyDraft" | "addressDraft" | "dnsDraft" | "peerPublicKeyDraft" | "peerPresharedKeyDraft" | "endpointDraft" | "allowedIpsDraft" | "keepaliveDraft") => {
+      document.querySelector<HTMLInputElement>(id)?.addEventListener("input", (ev) => {
+        if (modal.kind !== "vpn") return;
+        modal[key] = (ev.currentTarget as HTMLInputElement).value;
+      });
+    };
+    bindVpnInput("#vpn-name-input", "nameDraft");
+    bindVpnInput("#vpn-private-key-input", "privateKeyDraft");
+    bindVpnInput("#vpn-address-input", "addressDraft");
+    bindVpnInput("#vpn-dns-input", "dnsDraft");
+    bindVpnInput("#vpn-peer-key-input", "peerPublicKeyDraft");
+    bindVpnInput("#vpn-psk-input", "peerPresharedKeyDraft");
+    bindVpnInput("#vpn-endpoint-input", "endpointDraft");
+    bindVpnInput("#vpn-allowed-input", "allowedIpsDraft");
+    bindVpnInput("#vpn-keepalive-input", "keepaliveDraft");
+
+    document.querySelector<HTMLInputElement>("#vpn-tun-checkbox")?.addEventListener("change", (ev) => {
+      if (modal.kind !== "vpn") return;
+      modal.useTunDraft = (ev.currentTarget as HTMLInputElement).checked;
+    });
+
+    document.querySelector("#vpn-generate-key-btn")?.addEventListener("click", async () => {
+      const cur = modal;
+      if (cur.kind !== "vpn" || cur.saving || cur.starting) return;
+      cur.saving = true;
+      render();
+      try {
+        const keys = await invoke<{ privateKey: string; publicKey: string }>(
+          "generate_vpn_keypair",
+          {}
+        );
+        if (modal === cur) {
+          cur.privateKeyDraft = keys.privateKey;
+          cur.publicKeyDraft = keys.publicKey;
+        }
+      } catch (err) {
+        if (modal === cur) cur.error = String(err);
+      } finally {
+        cur.saving = false;
+        if (modal === cur) render();
+      }
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-vpn-start]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "vpn" || modal.starting || modal.saving) return;
+        const cur = modal;
+        const id = btn.dataset.vpnStart ?? "";
+        cur.starting = true;
+        cur.error = undefined;
+        render();
+        try {
+          const isActive = state.vpnStatus?.up && state.vpnStatus.profileId === id;
+          const nextStatus = isActive
+            ? await invoke<VpnStatus>("stop_vpn", {})
+            : await invoke<VpnStatus>("start_vpn", {
+                profileId: id,
+                useTun: cur.useTunDraft,
+              });
+          if (snapshot) snapshot = { ...snapshot, vpnStatus: nextStatus };
+        } catch (err) {
+          if (modal === cur) cur.error = String(err);
+        } finally {
+          if (modal === cur) {
+            cur.starting = false;
+            render();
+          }
+        }
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-vpn-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (modal.kind !== "vpn") return;
+        const found = (state.vpnProfiles ?? []).find((p) => p.id === btn.dataset.vpnEdit);
+        if (!found) return;
+        fillVpnDrafts(found);
+        render();
+      });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-vpn-delete]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "vpn" || modal.saving || modal.starting) return;
+        const id = btn.dataset.vpnDelete ?? "";
+        if (modal.confirmDeleteId !== id) {
+          modal.confirmDeleteId = id;
+          render();
+          return;
+        }
+        modal.confirmDeleteId = null;
+        modal.saving = true;
+        render();
+        const ok = await callCommand("delete_vpn_profile", { profileId: id });
+        if (modal.kind === "vpn") {
+          modal.saving = false;
+          if (modal.editingId === id) modal.editingId = null;
+          if (ok && modal.editingId === null) {
+            const first = (snapshot?.vpnProfiles ?? [])[0] ?? null;
+            modal.selectedId = first ? first.id : null;
+          }
+          render();
+        }
+      });
+    });
+  }
+
   const handleSmartSwitchProvider = async (targetPid: ProviderId) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     const candidates = state.accounts.filter((a) => a.providerId === targetPid);
@@ -12308,7 +12663,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
-    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
+    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", vpnProfileIdDraft: "", timezoneDraft: "", cookieDraft: "" });
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
@@ -13283,6 +13638,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyViaRelayDraft: Boolean(acc.proxyViaRelay),
           proxyPoolIdDraft: acc.proxyPoolId ?? "",
           proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
+          vpnProfileIdDraft: acc.vpnProfileId ?? "",
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
           lightweightChat: Boolean(acc.lightweightChat),
@@ -13466,6 +13822,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.proxyTestResult = null;
     modal.error = undefined;
     render();
+  });
+
+  document.querySelector<HTMLSelectElement>("#modal-vpn-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
+    modal.vpnProfileIdDraft = (ev.currentTarget as HTMLSelectElement).value;
+    modal.error = undefined;
   });
 
   document.querySelector<HTMLInputElement>("#modal-proxy-via-relay-toggle")?.addEventListener("change", (ev) => {
@@ -14446,6 +14808,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             enabled: Boolean(currentModal.lightweightChat),
           });
         }
+        if (
+          saved &&
+          currentModal.kind === "rename" &&
+          (currentModal.vpnProfileIdDraft ?? "") !==
+            (currentModal.account.vpnProfileId ?? "")
+        ) {
+          saved = await callCommand("set_account_vpn_profile", {
+            providerId: currentModal.account.providerId,
+            uuid: currentModal.account.uuid,
+            vpnProfileId: currentModal.vpnProfileIdDraft.trim() || null,
+          });
+        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {
@@ -14454,6 +14828,46 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       if (saved && modal === currentModal) {
         await setModal({ kind: "none" });
+      }
+    } else if (currentModal.kind === "vpn") {
+      if (currentModal.saving || currentModal.editingId === null) return;
+      currentModal.error = undefined;
+      currentModal.saving = true;
+      render();
+      try {
+        const splitList = (raw: string): string[] =>
+          raw.split(",").map((part) => part.trim()).filter(Boolean);
+        const keepalive = Number.parseInt(currentModal.keepaliveDraft.trim(), 10);
+        const profile: VpnProfile = {
+          id: currentModal.editingId === "" ? "" : currentModal.editingId,
+          name: currentModal.nameDraft.trim(),
+          privateKey: currentModal.privateKeyDraft.trim(),
+          publicKey: currentModal.publicKeyDraft.trim() || undefined,
+          address: splitList(currentModal.addressDraft),
+          dns: splitList(currentModal.dnsDraft),
+          peerPublicKey: currentModal.peerPublicKeyDraft.trim(),
+          peerPresharedKey: currentModal.peerPresharedKeyDraft.trim() || null,
+          endpoint: currentModal.endpointDraft.trim(),
+          allowedIps: splitList(currentModal.allowedIpsDraft),
+          persistentKeepaliveSecs:
+            Number.isFinite(keepalive) && keepalive > 0 ? keepalive : null,
+          createdAtMs: 0,
+        };
+        const nextState = await invoke<ManagerSnapshot>("save_vpn_profile", { profile });
+        snapshot = nextState;
+        if (modal === currentModal) {
+          currentModal.editingId = null;
+          currentModal.error = undefined;
+        }
+      } catch (err) {
+        if (modal === currentModal) {
+          currentModal.error = String(err);
+        }
+      } finally {
+        currentModal.saving = false;
+        if (modal === currentModal) {
+          render();
+        }
       }
     } else if (currentModal.kind === "settings") {
       if (currentModal.saving) return;
