@@ -187,7 +187,10 @@ jobs:
             --out "$RUNNER_TEMP/account-manager-release.apk" \
             src-tauri/gen/android/app/build/outputs/apk/universal/release/*-unsigned.apk
       - name: Verify APK signature
-        run: '"$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP"/account-manager-*.apk'
+        run: |
+          for apk in "$RUNNER_TEMP"/account-manager-*.apk; do
+            "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify "$apk"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: android-universal-${{ env.APK_VARIANT }}
